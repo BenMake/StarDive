@@ -1574,6 +1574,15 @@ class Session:
                         await self.stop(nack_id=nack_id)
                     else:
                         await self.stop()
+                    # Keep server text epoch monotonically aligned with client Gate 1
+                    # even when a stop arrives before `_qwen_text_agent` is created or
+                    # after an earlier agent has been closed.
+                    if active_live is None:
+                        self._skydive_text_epoch += 1
+                    else:
+                        self._skydive_text_epoch = max(
+                            self._skydive_text_epoch, int(getattr(active_live, "_interrupt_seq", 0))
+                        )
                 if scope == "escape":
                     await self.invalidate_surfaces_on_interrupt(reason="escape")
                     await self.live_stop()  # Esc twice ends the live session too
@@ -1936,6 +1945,23 @@ class Session:
             and "live" in self.capabilities
             and self.desktop is None
             and split_spec(self.cfg.provider)[0] in ("raixis", "ark")
+        )
+
+    @property
+    def windows_direct_ws_drive_client(self) -> bool:
+        """Owner-proof Windows resident WS client in Drive mode (no legacy stdio windows_ui).
+
+        Keeps `direct_live_client` False so server-side `WireGate` risk checks and deny
+        rules stay enforced, while delegating Drive-mode local 64x64 ROI mutation and
+        cross-resolution `frame.inspect` checks to the native Windows `FinalReviewGate`.
+        """
+        return bool(
+            self.owner
+            and self.owner_proof
+            and self.platform == "windows"
+            and self.desktop is None
+            and self.mode == "drive"
+            and not self.private_capture
         )
 
     def brain(self, provider=None, decider=None, planning=False, model=None, *, direct=False, live_step=None):
