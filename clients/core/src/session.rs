@@ -122,6 +122,17 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 // source frame's coordinate mapping mid-turn.
 const KEEP_FRAMES: usize = 128;
 const KEEP_TABLES: usize = 8;
+/// Upper bound on retained client diagnostic/session histories (`log`, `said`,
+/// `labels`, `results`, `refusals`) so long-lived sessions never grow unbounded.
+pub const MAX_HISTORY: usize = 512;
+
+fn push_bounded<V>(vec: &mut Vec<V>, item: V) {
+    if vec.len() >= MAX_HISTORY {
+        let excess = vec.len() + 1 - MAX_HISTORY;
+        vec.drain(..excess);
+    }
+    vec.push(item);
+}
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -306,6 +317,9 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Monotonic count of command results recorded over the session lifetime
+    /// (never shrinks when `results` evicts old entries past `MAX_HISTORY`).
+    results_total: usize,
     /// Conservative timestamp of the last real mutating action dispatch, for
     /// post-action FramePacer VIP boundary bypass.
     last_action_posted_at: Option<Instant>,
@@ -371,6 +385,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            results_total: 0,
             last_action_posted_at: None,
             last_frame_captured_at: None,
             last_capture_plan: None,
@@ -484,6 +499,12 @@ impl<T: Transport> Client<T> {
 
     pub fn voice_frames_received(&self) -> u64 {
         self.voice_frames_received
+    }
+
+    /// Monotonic total of command results recorded by this client, safe for
+    /// incremental change detection even after `results` hits `MAX_HISTORY`.
+    pub fn results_total(&self) -> usize {
+        self.results_total
     }
 
     /// Clear stopped/interrupted state before starting a fresh task or live call
@@ -1126,7 +1147,7 @@ impl<T: Transport> Client<T> {
             Ok(p) => p,
             Err(why) => {
                 self.invalidate_private_frames();
-                self.log.push(format!("no frame: {why:?}"));
+                push_bounded(&mut self.log, format!("no frame: {why:?}"));
                 return Ok(false);
             }
         };
@@ -1187,8 +1208,10 @@ impl<T: Transport> Client<T> {
         let captured = single_window_captured_at(self.started, grab_started, post_grab, reported);
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.invalidate_private_frames();
-            self.log
-                .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
+            push_bounded(
+                &mut self.log,
+                format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")),
+            );
             return Ok(false);
         }
         if self.sharing_stopped()? {
@@ -1354,8 +1377,10 @@ impl<T: Transport> Client<T> {
             && self.cfg.mode == Mode::Background
             && self.cfg.platform.as_deref() == Some("linux")
         {
-            self.log
-                .push("first frame has no usable accessibility elements for Linux Background mode".into());
+            push_bounded(
+                &mut self.log,
+                "first frame has no usable accessibility elements for Linux Background mode".into(),
+            );
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
@@ -1510,7 +1535,7 @@ impl<T: Transport> Client<T> {
                         overlay.clear();
                     }
                 }
-                self.labels.push(l.label.clone());
+                push_bounded(&mut self.labels, l.label.clone());
             }
             BrainEvent::InkDraw(ink) => {
                 if self.stopped() {
@@ -1546,8 +1571,8 @@ impl<T: Transport> Client<T> {
                     overlay.draw(ink, region, mapped.map(|m| m.frame));
                 }
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
+            BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 if let Some(incoming_epoch) = c.cmds.iter().filter_map(|cmd| cmd.epoch).max() {
                     let prior_epoch = self.final_gate.min_accepted_epoch();
@@ -1570,10 +1595,10 @@ impl<T: Transport> Client<T> {
                     }
                 }
                 if self.cfg.confirm == ConfirmPolicy::Defer {
-                    self.log.push(format!("confirm deferred: {}", r.summary));
+                    push_bounded(&mut self.log, format!("confirm deferred: {}", r.summary));
                 } else {
                     let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                    self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                    push_bounded(&mut self.log, format!("confirm {:?}: {}", approved, r.summary));
                     self.send(
                         ev::CONFIRM_REPLY,
                         &ConfirmReply {
@@ -1822,12 +1847,13 @@ impl<T: Transport> Client<T> {
         }
         let results = std::mem::take(&mut self.finished);
         // Keep the single-use proof out of the resident client's result history.
-        self.results.extend(results.iter().cloned().map(|mut result| {
+        for mut result in results.iter().cloned() {
             if let Some(Value::Object(fields)) = &mut result.observed {
                 fields.remove("confirm_token");
             }
-            result
-        }));
+            push_bounded(&mut self.results, result);
+            self.results_total = self.results_total.saturating_add(1);
+        }
         self.send(ev::COMMAND_RESULTS, &CommandResults { results })
     }
 
@@ -2299,17 +2325,20 @@ impl<T: Transport> Client<T> {
                 // the agent still holds before reporting the failure.
                 let released = self.release_input();
                 if !released.is_empty() {
-                    self.log.push(format!("released after a failed post: {released:?}"));
+                    push_bounded(&mut self.log, format!("released after a failed post: {released:?}"));
                 }
                 if self.cfg.platform.as_deref() == Some("windows")
                     && self.cfg.mode == Mode::Background
                     && e == "off_target_window"
                     && let Some(hint) = refusal_hint(events)
                 {
-                    self.refusals.push(InputRefusal {
-                        cmd_id: c.cmd_id.clone(),
-                        hint,
-                    });
+                    push_bounded(
+                        &mut self.refusals,
+                        InputRefusal {
+                            cmd_id: c.cmd_id.clone(),
+                            hint,
+                        },
+                    );
                 }
                 Err(e)
             }
@@ -2709,7 +2738,7 @@ impl<T: Transport> Client<T> {
         match res {
             Ok(names) => names,
             Err(e) => {
-                self.log.push(format!("release failed: {e}"));
+                push_bounded(&mut self.log, format!("release failed: {e}"));
                 Vec::new()
             }
         }
@@ -5578,5 +5607,77 @@ mod tests {
         assert!(c.capture_once().unwrap());
         assert_eq!(*handles.grabs.borrow(), 2);
         assert!(c.last_frame_captured_at().is_some());
+    }
+
+    #[test]
+    fn client_history_vectors_are_fifo_bounded_and_results_total_stays_monotonic() {
+        let (backends, _) = fakes::backends(None);
+        let cfg = ClientConfig::new("stardive-windows/0.1");
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        let total = MAX_HISTORY + 25;
+
+        for i in 0..total {
+            peer.send_text(encode(
+                ev::LABEL_UPDATED,
+                Some("s1"),
+                i as f64,
+                i as u64 + 1,
+                &json!({"label": format!("L{i}")}),
+            ))
+            .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+        }
+        assert_eq!(c.labels.len(), MAX_HISTORY);
+        assert_eq!(c.labels.first().map(String::as_str), Some("L25"));
+        assert_eq!(
+            c.labels.last().map(String::as_str),
+            Some(format!("L{}", total - 1).as_str())
+        );
+
+        for i in 0..total {
+            peer.send_text(encode(
+                ev::SAY,
+                Some("s1"),
+                i as f64,
+                i as u64 + 1,
+                &json!({"text": format!("S{i}")}),
+            ))
+            .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+        }
+        assert_eq!(c.said.len(), MAX_HISTORY);
+        assert_eq!(c.said.first().map(String::as_str), Some("S25"));
+
+        for i in 0..total {
+            peer.send_text(encode(
+                ev::ERROR,
+                Some("s1"),
+                i as f64,
+                i as u64 + 1,
+                &json!({"code": "e", "message": format!("E{i}")}),
+            ))
+            .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+        }
+        assert_eq!(c.log.len(), MAX_HISTORY);
+        assert!(c.log.first().unwrap().ends_with("E25"));
+
+        for i in 0..total {
+            peer.send_text(encode(
+                ev::COMMANDS,
+                Some("s1"),
+                i as f64,
+                i as u64 + 1,
+                &json!({"cmds": [{"cmd_id": format!("c{i}"), "line": "say ok", "mode": "drive"}]}),
+            ))
+            .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+            drain(&mut peer);
+        }
+        assert_eq!(c.results.len(), MAX_HISTORY);
+        assert_eq!(c.results_total(), total);
+        assert_eq!(c.results.first().unwrap().cmd_id, "c25");
+        assert_eq!(c.results.last().unwrap().cmd_id, format!("c{}", total - 1));
     }
 }

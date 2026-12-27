@@ -60,6 +60,8 @@ const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const TASK_TIMEOUT: Duration = Duration::from_secs(150);
+const IDLE_UI_INITIAL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_UI_QUIET_SETTLE: Duration = Duration::from_millis(600);
 const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
 const HISTORY_LIMIT: usize = 200;
 const MEMORY_ENTRY_LIMIT: usize = 12;
@@ -252,6 +254,7 @@ struct Run {
     monitor: Mutex<Option<Monitor>>,
     sender: Mutex<Option<PrioritizedSender>>,
     wake: mpsc::Sender<Instant>,
+    is_idle_ui: bool,
 }
 
 impl Run {
@@ -367,6 +370,7 @@ fn prepare_cleanup(
 /// Keep the next run out until the previous release thread has finished.
 pub(super) struct Reservation {
     active: Active,
+    active_cleared: Arc<Condvar>,
     run: Arc<Run>,
     cleanup: Option<JoinHandle<()>>,
 }
@@ -395,6 +399,7 @@ impl Drop for Reservation {
             let _ = handle.join();
         }
         self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.active_cleared.notify_all();
     }
 }
 
@@ -427,9 +432,11 @@ enum HostCmd {
         approved: bool,
     },
     UiAction {
+        app: AppHandle,
         action: freefall_client_core::protocol::UiAction,
     },
     AnswerInsert {
+        app: AppHandle,
         text: String,
     },
     MemorySync {
@@ -458,6 +465,7 @@ struct PersistentSession {
     sender: PrioritizedSender,
     provider: String,
     provider_spec: String,
+    scope_description: String,
     created: SessionCreated,
 }
 
@@ -469,6 +477,7 @@ pub struct SessionHost {
     worker_done: Arc<(Mutex<bool>, Condvar)>,
     shutdown_flag: Arc<AtomicBool>,
     active: Active,
+    active_cleared: Arc<Condvar>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -479,6 +488,8 @@ impl SessionHost {
     pub fn new(official: bool, overlay: NativeOverlayService) -> Self {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let active = Active::default();
+        let active_cleared = Arc::new(Condvar::new());
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(true));
@@ -487,6 +498,8 @@ impl SessionHost {
         let (tx, rx) = mpsc::channel::<HostCmd>();
         let shutdown_w = Arc::clone(&shutdown_flag);
         let done_w = Arc::clone(&worker_done);
+        let active_w = Arc::clone(&active);
+        let cleared_w = Arc::clone(&active_cleared);
         let live_w = Arc::clone(&live_audio);
         let vp_w = Arc::clone(&voice_player);
         let ve_w = Arc::clone(&voice_enabled);
@@ -495,7 +508,9 @@ impl SessionHost {
         let handle = thread::Builder::new()
             .name("stardive-session-host".into())
             .spawn(move || {
-                run_session_worker(official, overlay, rx, shutdown_w, live_w, vp_w, ve_w, prof_w);
+                run_session_worker(
+                    official, overlay, rx, shutdown_w, active_w, cleared_w, live_w, vp_w, ve_w, prof_w,
+                );
                 let (lock, cv) = &*done_w;
                 if let Ok(mut done) = lock.lock() {
                     *done = true;
@@ -510,7 +525,8 @@ impl SessionHost {
             worker: Mutex::new(Some(handle)),
             worker_done,
             shutdown_flag,
-            active: Active::default(),
+            active,
+            active_cleared,
             live_audio,
             voice_player,
             voice_enabled,
@@ -549,6 +565,23 @@ impl SessionHost {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
         }
+        // A new explicit user task/live request seamlessly preempts an idle A2UI
+        // turn and waits briefly for its OS monitor to tear down cleanly.
+        if let Some(existing) = active.as_ref()
+            && existing.is_idle_ui
+        {
+            existing.interrupt();
+            let (guard, _) = self
+                .active_cleared
+                .wait_timeout_while(active, Duration::from_secs(2), |slot| {
+                    slot.as_ref().is_some_and(|r| r.is_idle_ui)
+                })
+                .map_err(|_| "会话状态异常")?;
+            active = guard;
+        }
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return Err("本机桌面会话已关闭。".into());
+        }
         if active.is_some() {
             return Err("请先停止当前任务".into());
         }
@@ -559,6 +592,7 @@ impl SessionHost {
             monitor: Mutex::new(None),
             sender: Mutex::new(None),
             wake,
+            is_idle_ui: false,
         });
         let r = run.clone();
         let voice = self.voice_player.clone();
@@ -578,6 +612,7 @@ impl SessionHost {
         *active = Some(run.clone());
         Ok(Reservation {
             active: self.active.clone(),
+            active_cleared: self.active_cleared.clone(),
             run,
             cleanup: Some(cleanup),
         })
@@ -658,13 +693,17 @@ impl SessionHost {
     }
 
     /// Submit a structured `ui.action` emitted from an island or pinned micro-surface.
-    pub fn send_ui_action(&self, action: freefall_client_core::protocol::UiAction) -> Result<(), String> {
-        self.send_cmd(HostCmd::UiAction { action })
+    pub fn send_ui_action(
+        &self,
+        app: AppHandle,
+        action: freefall_client_core::protocol::UiAction,
+    ) -> Result<(), String> {
+        self.send_cmd(HostCmd::UiAction { app, action })
     }
 
     /// Submit an `answer.insert` request from a KeyValue micro-surface row.
-    pub fn send_answer_insert(&self, text: String) -> Result<(), String> {
-        self.send_cmd(HostCmd::AnswerInsert { text })
+    pub fn send_answer_insert(&self, app: AppHandle, text: String) -> Result<(), String> {
+        self.send_cmd(HostCmd::AnswerInsert { app, text })
     }
 
     /// Synchronize memory state (`memory.set`) with the resident Brain immediately.
@@ -730,12 +769,439 @@ impl Drop for SessionHost {
 // Dedicated session worker thread
 // ---------------------------------------------------------------------------
 
+fn ui_surface_targets(op: &str, lifecycle: &str, placement: &str) -> &'static [&'static str] {
+    if op == "patch_data" {
+        &["island", "pinned"]
+    } else if lifecycle == "pinned" || placement == "corner_pill" {
+        &["pinned"]
+    } else {
+        &["island"]
+    }
+}
+
+fn emit_ui_surface(app: &AppHandle, surface: &freefall_client_core::protocol::UiSurface) {
+    for &target in ui_surface_targets(&surface.op, &surface.lifecycle, &surface.placement) {
+        let _ = app.emit_to(target, "ui_surface", surface);
+    }
+}
+
+enum IdleUiRequest {
+    Action(freefall_client_core::protocol::UiAction),
+    AnswerInsert(String),
+}
+
+struct IdleTurnTracker {
+    started: Instant,
+    last_activity: Instant,
+    saw_activity: bool,
+    busy_seen: bool,
+    task_active: bool,
+}
+
+impl IdleTurnTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last_activity: now,
+            saw_activity: false,
+            busy_seen: false,
+            task_active: false,
+        }
+    }
+
+    fn note_activity(&mut self, now: Instant) {
+        self.saw_activity = true;
+        self.last_activity = now;
+    }
+
+    fn reset_for_followup(&mut self, now: Instant) {
+        self.started = now;
+        self.last_activity = now;
+        self.saw_activity = false;
+        self.busy_seen = false;
+        self.task_active = false;
+    }
+
+    /// Update state from one incoming `BrainEvent`. Returns `true` when the turn is complete.
+    fn on_event(&mut self, event: &BrainEvent, now: Instant) -> bool {
+        match event {
+            BrainEvent::TaskUpdated(t) => {
+                self.note_activity(now);
+                match t.state.as_str() {
+                    "active" => {
+                        self.task_active = true;
+                        self.busy_seen = true;
+                        false
+                    }
+                    "done" | "stopped" => {
+                        self.task_active = false;
+                        !self.busy_seen
+                    }
+                    _ => false,
+                }
+            }
+            BrainEvent::Label(l) => {
+                self.note_activity(now);
+                if matches!(l.label.as_str(), "Listening" | "Paused") {
+                    self.busy_seen && !self.task_active
+                } else {
+                    self.busy_seen = true;
+                    false
+                }
+            }
+            BrainEvent::Error(_) => {
+                self.note_activity(now);
+                !self.task_active
+            }
+            BrainEvent::Say(_)
+            | BrainEvent::UiSurface(_)
+            | BrainEvent::UiSurfaceClose(_)
+            | BrainEvent::ConfirmRequest(_) => {
+                self.note_activity(now);
+                false
+            }
+            BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent && tr.is_final == Some(true) => {
+                self.note_activity(now);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn timed_out(&self, now: Instant, has_pending_confirm: bool) -> bool {
+        if now.saturating_duration_since(self.started) >= TASK_TIMEOUT {
+            return true;
+        }
+        if has_pending_confirm {
+            return false;
+        }
+        if !self.saw_activity {
+            return now.saturating_duration_since(self.started) >= IDLE_UI_INITIAL_ACK_TIMEOUT;
+        }
+        if !self.busy_seen && !self.task_active {
+            return now.saturating_duration_since(self.last_activity) >= IDLE_UI_QUIET_SETTLE;
+        }
+        false
+    }
+}
+
+fn reserve_idle_ui(
+    active: &Active,
+    active_cleared: &Arc<Condvar>,
+    shutdown_flag: &AtomicBool,
+    voice_player: &Arc<NativeVoicePlayer>,
+    app: &AppHandle,
+    background: bool,
+) -> Result<Reservation, String> {
+    let mut slot = active.lock().map_err(|_| "会话状态异常".to_string())?;
+    if shutdown_flag.load(Ordering::Acquire) {
+        return Err("本机桌面会话已关闭。".into());
+    }
+    if slot.is_some() {
+        return Err("已有正在执行的任务。".into());
+    }
+    let (wake, rx) = mpsc::channel();
+    let run = Arc::new(Run {
+        desktop: Default::default(),
+        input: InputRun::default(),
+        monitor: Mutex::new(None),
+        sender: Mutex::new(None),
+        wake,
+        is_idle_ui: true,
+    });
+    let r = run.clone();
+    let voice = voice_player.clone();
+    let input = run.input.clone();
+    let app_cancel = app.clone();
+    let cleanup = prepare_cleanup(
+        rx,
+        input.token.clone(),
+        move || input.release(),
+        move || {
+            if let Some(sender) = r.sender.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                sender.interrupt();
+            }
+            voice.flush();
+            super::cancel_local(&app_cancel, r.desktop_reason());
+        },
+    )?;
+    *slot = Some(run.clone());
+    drop(slot);
+    let reservation = Reservation {
+        active: active.clone(),
+        active_cleared: active_cleared.clone(),
+        run,
+        cleanup: Some(cleanup),
+    };
+    reservation.monitor(background)?;
+    Ok(reservation)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_idle_ui_turn(
+    run: &Arc<Run>,
+    slot: &mut Option<PersistentSession>,
+    app: &AppHandle,
+    request: IdleUiRequest,
+    rx: &mpsc::Receiver<HostCmd>,
+    shutdown_flag: &AtomicBool,
+    pending_cmd: &mut Option<HostCmd>,
+) -> Result<Value, String> {
+    let Some(session) = slot.as_mut() else {
+        return Err("当前没有活动会话。".into());
+    };
+    session.client.reset_stopped_for_new_run();
+    run.bind(session)?;
+    if let Err(err) = session.client.capture_once() {
+        *slot = None;
+        return Err(format!("无法继续捕获所选范围：{err}"));
+    }
+    if session.client.stopped() {
+        return Err("已连续按两次 Esc 停止。".into());
+    }
+    run.check()?;
+    let send_res = match request {
+        IdleUiRequest::Action(action) => session.client.send_ui_action(&action),
+        IdleUiRequest::AnswerInsert(text) => session.client.send_answer_insert(&text),
+    };
+    if let Err(err) = send_res {
+        *slot = None;
+        return Err(format!("本机执行连接中断：{err}"));
+    }
+
+    let started = Instant::now();
+    let mut tracker = IdleTurnTracker::new(started);
+    let mut pacer = FramePacer::default();
+    pacer.note_sent(started, session.client.last_frame_captured_at());
+    let mut last_sample = started;
+    let mut action_armed_at: Option<Instant> = None;
+    let mut pending_confirm: Option<Card> = None;
+    let mut drop_session = false;
+    let scope_desc = session.scope_description.clone();
+    let provider_name = session.provider.clone();
+
+    let outcome: Result<(), String> = loop {
+        run.check()?;
+        if shutdown_flag.load(Ordering::Acquire) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = session.client.send_user_stop();
+            drop_session = true;
+            break Err("已停止。".into());
+        }
+        if tracker.timed_out(Instant::now(), pending_confirm.is_some()) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            break Ok(());
+        }
+
+        let mut decision = None;
+        let mut stop_err: Option<String> = None;
+        let mut preempted = false;
+        loop {
+            run.check()?;
+            match rx.try_recv() {
+                Ok(cmd @ (HostCmd::RunTask { .. } | HostCmd::RunLive { .. })) => {
+                    *pending_cmd = Some(cmd);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    let _ = session.client.send_user_stop();
+                    preempted = true;
+                    break;
+                }
+                Ok(HostCmd::DismissInk { latest }) => {
+                    let _ = if latest {
+                        session.client.dismiss_latest()
+                    } else {
+                        session.client.dismiss_ink()
+                    };
+                }
+                Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
+                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                        decision.get_or_insert((confirm_id, approved));
+                    }
+                }
+                Ok(HostCmd::MemorySync {
+                    text: m,
+                    enabled,
+                    clear,
+                }) => {
+                    let _ = session.client.send_memory_set(&m, enabled, clear);
+                }
+                Ok(HostCmd::UiAction { action, .. }) => {
+                    if let Err(err) = session.client.send_ui_action(&action) {
+                        drop_session = true;
+                        stop_err = Some(format!("本机执行连接中断：{err}"));
+                        break;
+                    }
+                    tracker.reset_for_followup(Instant::now());
+                }
+                Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
+                    if let Err(err) = session.client.send_answer_insert(&insert_text) {
+                        drop_session = true;
+                        stop_err = Some(format!("本机执行连接中断：{err}"));
+                        break;
+                    }
+                    tracker.reset_for_followup(Instant::now());
+                }
+                Ok(HostCmd::Disconnect) => {
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    let _ = session.client.send_user_stop();
+                    drop_session = true;
+                    stop_err = Some("已停止。".into());
+                    break;
+                }
+                Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                    shutdown_flag.store(true, Ordering::Release);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    let _ = session.client.send_user_stop();
+                    drop_session = true;
+                    stop_err = Some("已停止。".into());
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(_) => {}
+            }
+        }
+        if preempted {
+            break Ok(());
+        }
+        if let Some(err) = stop_err {
+            break Err(err);
+        }
+
+        if let Err(err) = session.client.poll_user() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            drop_session = true;
+            break Err(format!("键鼠安全监控异常：{err}"));
+        }
+        if session.client.stopped() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+            let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
+            break Err("已连续按两次 Esc 停止。".into());
+        }
+        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
+            drop_session = true;
+            break Err(format!("确认回传失败：{err}"));
+        }
+
+        let now = Instant::now();
+        let mut wait = LOCAL_SAMPLE_INTERVAL
+            .saturating_sub(now.saturating_duration_since(last_sample))
+            .min(Duration::from_millis(25));
+        if let Some(due) = pacer.next_due_in(now) {
+            wait = wait.min(due);
+        }
+        if let Some(card) = &pending_confirm {
+            wait = wait.min(card.deadline.saturating_duration_since(now));
+        }
+
+        let prev_results = session.client.results_total();
+        let ev = match session.client.pump(wait) {
+            Ok(ev) => ev,
+            Err(err) => {
+                drop_session = true;
+                break Err(format!("本机执行连接中断：{err}"));
+            }
+        };
+        if session.client.stopped() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+            let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
+            break Err("已连续按两次 Esc 停止。".into());
+        }
+        if session.client.results_total() != prev_results {
+            tracker.note_activity(Instant::now());
+        }
+
+        if let Some(ref event) = ev {
+            if confirmation::invalidates_card(event) {
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            }
+            match event {
+                BrainEvent::UiSurface(surface) => {
+                    emit_ui_surface(app, surface);
+                }
+                BrainEvent::UiSurfaceClose(close) => {
+                    let _ = app.emit_to("island", "ui_surface_close", close);
+                    let _ = app.emit_to("pinned", "ui_surface_close", close);
+                }
+                BrainEvent::Say(s) => {
+                    let is_q = s.kind.as_deref() == Some("question");
+                    let options = if is_q {
+                        clean_options(s.options.as_deref())
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = app.emit(
+                        "progress",
+                        json!({"idleUi": true, "event": "answer", "text": s.text, "question": is_q, "options": options}),
+                    );
+                }
+                BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent && tr.is_final == Some(true) => {
+                    if !tr.text.trim().is_empty() {
+                        let _ = app.emit("progress", json!({"idleUi": true, "event": "answer", "text": tr.text}));
+                    }
+                }
+                BrainEvent::ConfirmRequest(r) => {
+                    begin_island_confirm(
+                        app,
+                        &mut session.client,
+                        &mut pending_confirm,
+                        &Value::Null,
+                        &scope_desc,
+                        r,
+                        confirmation::LIVE_LIMIT,
+                    );
+                }
+                BrainEvent::Error(e) => {
+                    let msg = friendly_problem(&e.message, &provider_name);
+                    let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": msg}));
+                }
+                BrainEvent::Label(l) => {
+                    let _ = app.emit(
+                        "progress",
+                        json!({"idleUi": true, "event": "status", "text": label_cn(&l.label)}),
+                    );
+                }
+                _ => {}
+            }
+            if tracker.on_event(event, Instant::now()) {
+                break Ok(());
+            }
+        }
+
+        if let Err(err) = step_frame_pacer(
+            &mut session.client,
+            &mut pacer,
+            &mut last_sample,
+            &mut action_armed_at,
+            prev_results,
+            ev.as_ref(),
+        ) {
+            drop_session = true;
+            break Err(format!("画面捕获中断：{err}"));
+        }
+    };
+
+    if let Some(ref mut s) = *slot {
+        fail_closed_confirm(app, &mut s.client, &mut pending_confirm);
+        let _ = s.client.release_input();
+    } else if let Some(card) = pending_confirm.take() {
+        dismiss_card(app, &card, false);
+    }
+    if drop_session {
+        *slot = None;
+    }
+    outcome.map(|()| json!({"ok": true}))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session_worker(
     official: bool,
     overlay: NativeOverlayService,
     rx: mpsc::Receiver<HostCmd>,
     shutdown_flag: Arc<AtomicBool>,
+    active: Active,
+    active_cleared: Arc<Condvar>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -744,6 +1210,7 @@ fn run_session_worker(
     let _com = freefall_windows::win::init().ok();
 
     let mut session: Option<PersistentSession> = None;
+    let mut pending_cmd: Option<HostCmd> = None;
 
     loop {
         if shutdown_flag.load(Ordering::Acquire) {
@@ -751,19 +1218,19 @@ fn run_session_worker(
                 *g = None;
             }
             session.take();
-            // SAFETY: worker thread owns `STARDIVE_DISPLAY` lifetime for embedded sessions.
-            unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
             break;
         }
-        match rx.recv_timeout(Duration::from_millis(120)) {
+        let next = match pending_cmd.take() {
+            Some(cmd) => Ok(cmd),
+            None => rx.recv_timeout(Duration::from_millis(120)),
+        };
+        match next {
             Ok(HostCmd::Shutdown) => {
                 shutdown_flag.store(true, Ordering::Release);
                 if let Ok(mut g) = live_audio.lock() {
                     *g = None;
                 }
                 session.take();
-                // SAFETY: worker thread owns `STARDIVE_DISPLAY` lifetime for embedded sessions.
-                unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
                 break;
             }
             Ok(HostCmd::Disconnect) => {
@@ -775,7 +1242,6 @@ fn run_session_worker(
                     *g = None;
                 }
                 session.take();
-                unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
             }
             Ok(HostCmd::DismissInk { latest }) => {
                 if let Some(s) = &mut session {
@@ -793,18 +1259,104 @@ fn run_session_worker(
                     session = None;
                 }
             }
-            Ok(HostCmd::UiAction { action }) => {
-                if let Some(ref mut s) = session
-                    && s.client.send_ui_action(&action).is_err()
-                {
+            Ok(HostCmd::UiAction { app, action }) => {
+                let connected = session
+                    .as_ref()
+                    .filter(|s| !s.sender.is_closed() && s.sender.fatal_error().is_none())
+                    .map(|s| s.key.mode == Mode::Background);
+                let Some(background) = connected else {
                     session = None;
+                    crate::log_bridge_note("WARNING", "idle_ui_action_no_session", None, None, None);
+                    let _ = app.emit(
+                        "progress",
+                        json!({"idleUi": true, "event": "error", "text": "当前没有活动会话，请先发起一次任务。"}),
+                    );
+                    continue;
+                };
+                match reserve_idle_ui(
+                    &active,
+                    &active_cleared,
+                    &shutdown_flag,
+                    &voice_player,
+                    &app,
+                    background,
+                ) {
+                    Ok(reservation) => {
+                        let res = reservation.run.input.scoped(|| {
+                            execute_idle_ui_turn(
+                                &reservation.run,
+                                &mut session,
+                                &app,
+                                IdleUiRequest::Action(action),
+                                &rx,
+                                &shutdown_flag,
+                                &mut pending_cmd,
+                            )
+                        });
+                        let res = reservation.run.finish(&mut session, res);
+                        if let Some(ref mut s) = session {
+                            s.client.stop_capture();
+                        }
+                        overlay.clear();
+                        if let Err(err) = res {
+                            crate::log_bridge_note("WARNING", "idle_ui_action_failed", None, None, None);
+                            let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": err}));
+                        }
+                        drop(reservation);
+                    }
+                    Err(_) => {
+                        crate::log_bridge_note("WARNING", "idle_ui_action_reserve_failed", None, None, None);
+                    }
                 }
             }
-            Ok(HostCmd::AnswerInsert { text }) => {
-                if let Some(ref mut s) = session
-                    && s.client.send_answer_insert(&text).is_err()
-                {
+            Ok(HostCmd::AnswerInsert { app, text }) => {
+                let connected = session
+                    .as_ref()
+                    .filter(|s| !s.sender.is_closed() && s.sender.fatal_error().is_none())
+                    .map(|s| s.key.mode == Mode::Background);
+                let Some(background) = connected else {
                     session = None;
+                    crate::log_bridge_note("WARNING", "idle_answer_insert_no_session", None, None, None);
+                    let _ = app.emit(
+                        "progress",
+                        json!({"idleUi": true, "event": "error", "text": "当前没有活动会话，请先发起一次任务。"}),
+                    );
+                    continue;
+                };
+                match reserve_idle_ui(
+                    &active,
+                    &active_cleared,
+                    &shutdown_flag,
+                    &voice_player,
+                    &app,
+                    background,
+                ) {
+                    Ok(reservation) => {
+                        let res = reservation.run.input.scoped(|| {
+                            execute_idle_ui_turn(
+                                &reservation.run,
+                                &mut session,
+                                &app,
+                                IdleUiRequest::AnswerInsert(text),
+                                &rx,
+                                &shutdown_flag,
+                                &mut pending_cmd,
+                            )
+                        });
+                        let res = reservation.run.finish(&mut session, res);
+                        if let Some(ref mut s) = session {
+                            s.client.stop_capture();
+                        }
+                        overlay.clear();
+                        if let Err(err) = res {
+                            crate::log_bridge_note("WARNING", "idle_answer_insert_failed", None, None, None);
+                            let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": err}));
+                        }
+                        drop(reservation);
+                    }
+                    Err(_) => {
+                        crate::log_bridge_note("WARNING", "idle_answer_insert_reserve_failed", None, None, None);
+                    }
                 }
             }
             Ok(HostCmd::LiveAudio { .. }) | Ok(HostCmd::LiveText { .. }) | Ok(HostCmd::ConfirmDecision { .. }) => {
@@ -867,7 +1419,6 @@ fn run_session_worker(
                 let _ = reply.send(res);
                 if shutdown_flag.load(Ordering::Acquire) {
                     session.take();
-                    unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
                     break;
                 }
             }
@@ -903,7 +1454,6 @@ fn run_session_worker(
                 let _ = reply.send(res);
                 if shutdown_flag.load(Ordering::Acquire) {
                     session.take();
-                    unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
                     break;
                 }
             }
@@ -922,7 +1472,6 @@ fn run_session_worker(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 session.take();
-                unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
                 break;
             }
         }
@@ -1037,14 +1586,9 @@ fn ensure_connected_session<'a>(
         .as_ref()
         .is_some_and(|s| s.key == desired_key && !s.sender.is_closed() && s.sender.fatal_error().is_none());
 
-    // Keep the input guard on the same monitor as capture for the entire session.
+    // Pass the selected display explicitly to WinCapture/WinInput instead of
+    // mutating process-wide `STARDIVE_DISPLAY` (avoids UB and child env pollution).
     let display_key = scope.scope_tag.strip_prefix("screen:");
-    if let Some(disp_key) = display_key {
-        // SAFETY: only the single session-host worker mutates `STARDIVE_DISPLAY`.
-        unsafe { std::env::set_var("STARDIVE_DISPLAY", disp_key) };
-    } else {
-        unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
-    }
 
     if !reusable {
         *slot = None;
@@ -1057,7 +1601,9 @@ fn ensure_connected_session<'a>(
         )?;
 
         if mode == Mode::Drive && scope.private.is_none() {
-            backends.input = Box::new(freefall_windows::win::input::WinInput::desktop());
+            backends.input = Box::new(freefall_windows::win::input::WinInput::desktop_with_display(
+                display_key.map(str::to_owned),
+            ));
             freefall_windows::win::catalog::prewarm_async();
         }
 
@@ -1105,6 +1651,7 @@ fn ensure_connected_session<'a>(
             sender,
             provider: service.provider.clone(),
             provider_spec: service.spec.clone(),
+            scope_description: scope.description.clone(),
             created,
         });
     }
@@ -1259,10 +1806,10 @@ fn execute_task(
                 }) => {
                     let _ = session.client.send_memory_set(&m, enabled, clear);
                 }
-                Ok(HostCmd::UiAction { action }) => {
+                Ok(HostCmd::UiAction { action, .. }) => {
                     let _ = session.client.send_ui_action(&action);
                 }
-                Ok(HostCmd::AnswerInsert { text: insert_text }) => {
+                Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
                     let _ = session.client.send_answer_insert(&insert_text);
                 }
                 Ok(HostCmd::Disconnect) => {
@@ -1303,9 +1850,8 @@ fn execute_task(
 
         // Process Stop and physical takeover before acting on a queued click.
         if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
-            let _ = session.client.release_input();
-            *slot = None;
-            return Err(format!("确认回传失败：{err}"));
+            drop_session = true;
+            break Err(format!("确认回传失败：{err}"));
         }
         let now = Instant::now();
         let mut wait = if session.client.has_pending_inspect() {
@@ -1322,7 +1868,7 @@ fn execute_task(
         if let Some(card) = &pending_confirm {
             wait = wait.min(card.deadline.saturating_duration_since(now));
         }
-        let prev_results = session.client.results.len();
+        let prev_results = session.client.results_total();
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
             Err(err) => {
@@ -1343,12 +1889,7 @@ fn execute_task(
             }
             match event {
                 BrainEvent::UiSurface(surface) => {
-                    let target = if surface.lifecycle == "pinned" || surface.placement == "corner_pill" {
-                        "pinned"
-                    } else {
-                        "island"
-                    };
-                    let _ = app.emit_to(target, "ui_surface", surface);
+                    emit_ui_surface(app, surface);
                 }
                 BrainEvent::UiSurfaceClose(close) => {
                     let _ = app.emit_to("island", "ui_surface_close", close);
@@ -1790,10 +2331,10 @@ fn execute_live(
                 }) => {
                     let _ = session.client.send_memory_set(&m, enabled, clear);
                 }
-                Ok(HostCmd::UiAction { action }) => {
+                Ok(HostCmd::UiAction { action, .. }) => {
                     let _ = session.client.send_ui_action(&action);
                 }
-                Ok(HostCmd::AnswerInsert { text: insert_text }) => {
+                Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
                     let _ = session.client.send_answer_insert(&insert_text);
                 }
                 Ok(HostCmd::Disconnect) => {
@@ -1861,7 +2402,7 @@ fn execute_live(
         if let Some(card) = &pending_confirm {
             wait = wait.min(card.deadline.saturating_duration_since(now));
         }
-        let prev_results = session.client.results.len();
+        let prev_results = session.client.results_total();
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
             Err(err) => {
@@ -1891,12 +2432,7 @@ fn execute_live(
             }
             match event {
                 BrainEvent::UiSurface(surface) => {
-                    let target = if surface.lifecycle == "pinned" || surface.placement == "corner_pill" {
-                        "pinned"
-                    } else {
-                        "island"
-                    };
-                    let _ = app.emit_to(target, "ui_surface", surface);
+                    emit_ui_surface(app, surface);
                 }
                 BrainEvent::UiSurfaceClose(close) => {
                     let _ = app.emit_to("island", "ui_surface_close", close);
@@ -2144,7 +2680,7 @@ fn step_frame_pacer(
         if pacer.note_boundary(Some(posted), true) {
             flush_now = true;
         }
-    } else if prev_results != client.results.len() {
+    } else if prev_results != client.results_total() {
         *action_armed_at = Some(now);
         if pacer.note_boundary(Some(now), true) {
             flush_now = true;
@@ -3196,6 +3732,7 @@ mod tests {
                 monitor: Mutex::new(None),
                 sender: Mutex::new(None),
                 wake,
+                is_idle_ui: false,
             }),
             rx,
         )
@@ -3249,6 +3786,7 @@ mod tests {
             worker_done: Default::default(),
             shutdown_flag: Default::default(),
             active: Active::default(),
+            active_cleared: Arc::new(Condvar::new()),
             live_audio: Default::default(),
             voice_player: Arc::new(NativeVoicePlayer::new()),
             voice_enabled: Default::default(),
@@ -3743,6 +4281,65 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
 
         // Without an ack, drain returns false so caller drops the stale session.
         assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn ui_surface_patch_data_routes_to_both_island_and_pinned() {
+        assert_eq!(
+            ui_surface_targets("patch_data", "ephemeral", "island_card"),
+            &["island", "pinned"]
+        );
+        assert_eq!(
+            ui_surface_targets("patch_data", "pinned", "corner_pill"),
+            &["island", "pinned"]
+        );
+        assert_eq!(ui_surface_targets("render", "pinned", "island_card"), &["pinned"]);
+        assert_eq!(ui_surface_targets("render", "ephemeral", "corner_pill"), &["pinned"]);
+        assert_eq!(ui_surface_targets("render", "ephemeral", "island_card"), &["island"]);
+    }
+
+    #[test]
+    fn idle_ui_turn_tracker_tracks_task_lifecycle_and_settle_timeouts() {
+        use freefall_client_core::protocol::{LabelUpdated, Say, TaskUpdated};
+
+        let t0 = Instant::now();
+        let mut tracker = IdleTurnTracker::new(t0);
+        assert!(!tracker.timed_out(t0 + Duration::from_secs(2), false));
+        assert!(tracker.timed_out(t0 + IDLE_UI_INITIAL_ACK_TIMEOUT, false));
+
+        // Direct answer without active task settles after quiet window.
+        let say = BrainEvent::Say(Say {
+            text: "已更新".into(),
+            kind: None,
+            options: None,
+        });
+        assert!(!tracker.on_event(&say, t0 + Duration::from_millis(100)));
+        assert!(!tracker.timed_out(t0 + Duration::from_millis(400), false));
+        assert!(tracker.timed_out(t0 + Duration::from_millis(100) + IDLE_UI_QUIET_SETTLE, false));
+
+        // Active task waits until done + Listening label.
+        let mut task_tracker = IdleTurnTracker::new(t0);
+        let active = BrainEvent::TaskUpdated(TaskUpdated {
+            task_id: json!(1),
+            title: "t".into(),
+            state: "active".into(),
+            origin: Some("user".into()),
+        });
+        assert!(!task_tracker.on_event(&active, t0 + Duration::from_millis(50)));
+        assert!(!task_tracker.timed_out(t0 + Duration::from_secs(10), false));
+        let done = BrainEvent::TaskUpdated(TaskUpdated {
+            task_id: json!(1),
+            title: "t".into(),
+            state: "done".into(),
+            origin: Some("user".into()),
+        });
+        assert!(!task_tracker.on_event(&done, t0 + Duration::from_secs(2)));
+        let listening = BrainEvent::Label(LabelUpdated {
+            label: "Listening".into(),
+            detail: None,
+            nack_id: None,
+        });
+        assert!(task_tracker.on_event(&listening, t0 + Duration::from_secs(2)));
     }
 
     #[test]
