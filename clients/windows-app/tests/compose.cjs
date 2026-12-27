@@ -587,10 +587,6 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.confirm_dismiss({payload:{confirmId:"c-3",expired:true}});
     assert.equal(ids.caption.firstElementChild.textContent,"确认已超时");
     assert.equal(ids.confirmBar.hidden,true);
-    events.confirm_request({payload:{confirmId:"c-4",summary:"另一高风险命令",...timing(10000)}});
-    events.cancel();
-    assert.equal(ids.confirmBar.hidden,true);
-    assert.equal(pill.classList.contains("has-confirm"),false);
     events.confirm_request({payload:{confirmId:"local-c5",summary:"高风险按键",...timing(30000)}});
     const [,allow,cancel]=ids.confirmBar.children[1].children;
     assert.equal(allow.textContent,"确认");
@@ -598,6 +594,14 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await cancel.onclick({isTrusted:true});
     assert.equal(replies.at(-1).approved,false);
     assert.equal(replies.at(-1).confirmId,"local-c5");
+    events.confirm_request({payload:{confirmId:"c-4",summary:"另一高风险命令",...timing(10000)}});
+    events.cancel();
+    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(pill.classList.contains("has-confirm"),false);
+    const countAfterStop=replies.length;
+    events.confirm_request({payload:{confirmId:"local-stale",summary:"已停止的任务",...timing(30000)}});
+    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(replies.length,countAfterStop);
   }
   console.log("PASS island confirm_request, isTrusted guard, fail-closed timeout, dismiss and cancel");
 })().catch(error=>{console.error(error);process.exitCode=1});
