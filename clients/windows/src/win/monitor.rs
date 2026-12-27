@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::final_gate::FinalReviewGate;
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{KillSwitch, UserEvent, UserEventKind};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hooks::{self, Pumped};
 
-type FinalGateHook = (Arc<FinalReviewGate>, Instant);
+type FinalGateHook = (Arc<FinalReviewGate>, Instant, bool, KillSwitch);
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 /// Optional synchronous Gate 1 fence updated directly on the low-level hook thread.
 static FINAL_GATE: OnceLock<Mutex<Option<FinalGateHook>>> = OnceLock::new();
@@ -28,10 +28,10 @@ static FINAL_GATE: OnceLock<Mutex<Option<FinalGateHook>>> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 
-pub fn attach_final_gate(gate: Arc<FinalReviewGate>, started: Instant) {
+pub fn attach_final_gate(gate: Arc<FinalReviewGate>, started: Instant, interrupts_on_input: bool) {
     let slot = FINAL_GATE.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = slot.lock() {
-        *g = Some((gate, started));
+        *g = Some((gate, started, interrupts_on_input, KillSwitch::new()));
     }
 }
 
@@ -80,10 +80,17 @@ fn forward(e: Option<UserEvent>) {
     {
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
         if let Some(slot) = FINAL_GATE.get()
-            && let Ok(guard) = slot.try_lock()
-            && let Some((gate, started)) = guard.as_ref()
+            && let Ok(mut guard) = slot.try_lock()
+            && let Some((gate, started, interrupts_on_input, kill)) = guard.as_mut()
         {
-            gate.record_interrupt(started.elapsed().as_secs_f64(), true);
+            let is_kill = matches!(e.kind, UserEventKind::KeyDown { escape: true }) && kill.on_escape(e.t);
+            if is_kill || (*interrupts_on_input && gate.is_agent_busy()) {
+                // Match macOS ClientSession.swift: record the hardware timestamp
+                // synchronously only on actual takeover (Drive + busy) or
+                // double-Esc kill-switch, never while idle/inferring, and never
+                // speculatively advancing min_accepted_epoch before `input.nack`.
+                gate.record_interrupt(started.elapsed().as_secs_f64(), false);
+            }
         }
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())
@@ -238,5 +245,87 @@ impl Drop for Monitor {
         unsafe {
             let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefall_client_core::safety::UserEventKind;
+
+    #[test]
+    fn forward_records_timestamp_only_when_busy_in_drive_or_double_esc_and_never_advances_epoch_floor() {
+        let key_down = UserEvent {
+            kind: UserEventKind::KeyDown { escape: false },
+            tag: 0,
+            t: 1.0,
+        };
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        let started = Instant::now() - Duration::from_millis(50);
+
+        // Drive mode while IDLE (`agent_busy == false`): user pressing Enter to submit
+        // a prompt or scrolling during model inference must NOT poison `last_interrupt_ts`.
+        let drive_gate = Arc::new(FinalReviewGate::new());
+        attach_final_gate(Arc::clone(&drive_gate), started, true);
+        forward(Some(key_down));
+        forward(Some(UserEvent {
+            kind: UserEventKind::Scroll,
+            tag: 0,
+            t: 1.1,
+        }));
+        forward(Some(esc(2.0))); // single Esc while idle is ignored
+        assert_eq!(
+            drive_gate.last_interrupt_ts(),
+            0.0,
+            "idle Drive input must not advance last_interrupt_ts"
+        );
+        assert_eq!(drive_gate.min_accepted_epoch(), 0);
+
+        // Drive mode while BUSY (`agent_busy == true`): updates `last_interrupt_ts`
+        // synchronously without advancing `min_accepted_epoch` (aligned with macOS).
+        drive_gate.set_agent_busy(true);
+        forward(Some(key_down));
+        detach_final_gate();
+
+        let ts = drive_gate.last_interrupt_ts();
+        assert!(ts > 0.0, "busy drive hook must record hardware interrupt timestamp");
+        assert_eq!(
+            drive_gate.min_accepted_epoch(),
+            0,
+            "raw hook input must never speculatively advance min_accepted_epoch"
+        );
+        // Pre-input frame is vetoed; fresh post-input frame at epoch 0 is allowed.
+        assert_eq!(
+            drive_gate
+                .check_temporal_and_epoch(Some((ts - 0.01).max(0.0)), None, Some(0), false)
+                .error_code(),
+            Some("stale_context")
+        );
+        assert!(
+            drive_gate
+                .check_temporal_and_epoch(Some(ts + 0.05), None, Some(0), false)
+                .is_allowed()
+        );
+
+        // Double-Esc kill-switch records `last_interrupt_ts` synchronously even when idle
+        // in Background mode (`interrupts_on_input = false`).
+        let bg_gate = Arc::new(FinalReviewGate::new());
+        attach_final_gate(Arc::clone(&bg_gate), started, false);
+        forward(Some(key_down));
+        assert_eq!(bg_gate.last_interrupt_ts(), 0.0);
+        forward(Some(esc(10.0)));
+        assert_eq!(bg_gate.last_interrupt_ts(), 0.0);
+        forward(Some(esc(10.3)));
+        detach_final_gate();
+
+        assert!(
+            bg_gate.last_interrupt_ts() > 0.0,
+            "double-Esc must record interrupt timestamp even in Background/idle"
+        );
+        assert_eq!(bg_gate.min_accepted_epoch(), 0);
     }
 }

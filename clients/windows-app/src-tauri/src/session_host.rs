@@ -1081,9 +1081,13 @@ fn execute_task(
         }
 
         let now = Instant::now();
-        let mut wait = LOCAL_SAMPLE_INTERVAL
-            .saturating_sub(now.saturating_duration_since(last_sample))
-            .min(Duration::from_millis(25));
+        let mut wait = if session.client.has_pending_inspect() {
+            Duration::ZERO
+        } else {
+            LOCAL_SAMPLE_INTERVAL
+                .saturating_sub(now.saturating_duration_since(last_sample))
+                .min(Duration::from_millis(25))
+        };
         if let Some(due) = pacer.next_due_in(now) {
             wait = wait.min(due);
         }
@@ -1603,9 +1607,13 @@ fn execute_live(
         }
 
         let now = Instant::now();
-        let mut wait = LOCAL_SAMPLE_INTERVAL
-            .saturating_sub(now.saturating_duration_since(last_sample))
-            .min(Duration::from_millis(20));
+        let mut wait = if session.client.has_pending_inspect() {
+            Duration::ZERO
+        } else {
+            LOCAL_SAMPLE_INTERVAL
+                .saturating_sub(now.saturating_duration_since(last_sample))
+                .min(Duration::from_millis(20))
+        };
         if let Some(due) = pacer.next_due_in(now) {
             wait = wait.min(due);
         }
@@ -1899,6 +1907,19 @@ fn step_frame_pacer(
         && pacer.note_boundary(None, false)
     {
         flush_now = true;
+    }
+
+    if let Some(max_edge) = client.take_pending_inspect() {
+        pacer.note_attempt(now);
+        if client.capture_inspect(max_edge)? {
+            let done = Instant::now();
+            pacer.note_sent(done, client.last_frame_captured_at());
+            if !pacer.has_action_boundary() {
+                *action_armed_at = None;
+            }
+            *last_sample = done;
+            return Ok(());
+        }
     }
 
     if flush_now {

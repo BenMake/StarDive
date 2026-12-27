@@ -11,6 +11,7 @@
 //! 5. `wait` elapsed-credit deduction (`remaining_wait_ms = max(0, wait_ms - round(elapsed_credit_ms))`)
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Identifies which of the sequential client-side veto gates rejected an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +133,10 @@ struct State {
 #[derive(Default)]
 pub struct FinalReviewGate {
     state: Mutex<State>,
+    /// Lock-free Drive-mode execution/held-input indicator shared with native
+    /// low-level input hooks so idle/inference-time user input never poisons
+    /// `last_interrupt_ts` before an actual takeover.
+    agent_busy: AtomicBool,
 }
 
 impl FinalReviewGate {
@@ -145,6 +150,17 @@ impl FinalReviewGate {
     /// Current monotonic interrupt watermark on the session clock.
     pub fn last_interrupt_ts(&self) -> f64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).last_interrupt_ts
+    }
+
+    /// Update whether the client is currently executing commands or holding
+    /// keys/buttons in foreground Drive mode (lock-free, readable from OS hook threads).
+    pub fn set_agent_busy(&self, busy: bool) {
+        self.agent_busy.store(busy, Ordering::Release);
+    }
+
+    /// True while the client is actively executing or holding input in Drive mode.
+    pub fn is_agent_busy(&self) -> bool {
+        self.agent_busy.load(Ordering::Acquire)
     }
 
     /// Minimum turn/arbitration epoch currently accepted by Gate 1.
