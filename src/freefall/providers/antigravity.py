@@ -61,9 +61,15 @@ class AntigravityProvider:
             async with asyncio.timeout(90):
                 with tempfile.TemporaryDirectory() as cwd:
                     proc = await asyncio.create_subprocess_exec(
-                        exe, "acp", cwd=cwd, env=env, start_new_session=True,
-                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
+                        exe,
+                        "acp",
+                        cwd=cwd,
+                        env=env,
+                        start_new_session=True,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        limit=4 * 1024 * 1024,
                     )
                     try:
                         reply = await self._plan(proc, cwd, messages, images)

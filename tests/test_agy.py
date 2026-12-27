@@ -20,7 +20,9 @@ def test_registry():
 @pytest.mark.parametrize("stop", ["end_turn", "cancelled"])
 def test_acp(tmp_path, monkeypatch, stop):
     exe = tmp_path / "agy"
-    exe.write_text(f"#!{sys.executable}\n" + '''
+    exe.write_text(
+        f"#!{sys.executable}\n"
+        + """
 import json, os, sys
 assert sys.argv[1:] == ["acp"]
 assert "GEMINI_API_KEY" not in os.environ
@@ -51,7 +53,8 @@ for text in ["cli", "ck 1 2"]:
     update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
     send(method="session/update", params={"sessionId": "s", "update": update})
 send(id=prompt["id"], result={"stopReason": STOP})
-'''.replace("STOP", repr(stop)))
+""".replace("STOP", repr(stop))
+    )
     exe.chmod(0o700)
     monkeypatch.setenv("GEMINI_API_KEY", "fake")
     monkeypatch.setenv("AGY_AUTO_APPROVE", "true")
