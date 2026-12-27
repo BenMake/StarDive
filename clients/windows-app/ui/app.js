@@ -926,15 +926,20 @@ function settings(){
   for(const header of document.querySelectorAll("#voicePreferences h3"))
     header.insertAdjacentHTML("afterbegin",svg(symbols[header.dataset.symbol]));
   nav[1].textContent=voiceSectionTitle();
+  if(official){
+    nav[3].textContent="关于";
+    $("serviceLabel").textContent="运行状态";
+  }
   const labels=nav.map(b=>b.textContent);
+  $("historyBack").textContent="‹ 返回"+labels[3];
+  $("sideFeedback").insertAdjacentHTML("afterbegin",svg("M5 5h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-2-2V8a3 3 0 0 1 3-3zM10 8v2m0 2v.2M20 9q2 0 2 2v6q0 2-2 2v3l-4-3h-5"));
+  $("sideQuit").insertAdjacentHTML("afterbegin",svg("M12 2v10M6 5.5a9 9 0 1 0 12 0"));
   const icons=["M3 7h10m4 0h4M3 17h4m4 0h10M13 4h4v6h-4zM7 14h4v6H7z",
-    "M3 10v4m4-9v14m5-17v20M17 6v12m4-8v4",
+    official?"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M15 9a3 3 0 1 1-6 0 3 3 0 0 1 6 0M6 18q6-8 12 0":symbols.wave,
     "M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3",
-    "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 11v5m0-9v.5",
-    "M12 6v6l4 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"];
-  const tabs=[["通用","快捷键"],[official?"账号与积分":"模型与服务","语音"],["隐私与共享","安全"],[],[]];
-  const groupStarts=[0,2,4,6,7];
-  const sectionToGroup=i=>i>=7?4:Math.floor(i/2);
+    "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 11v5m0-9v.5"];
+  const tabs=[["通用","快捷键"],[official?"账号与积分":"模型与服务","语音"],["隐私与共享","安全"],[]];
+  const groupStarts=[0,2,4,6];
   function page(i){
     if(setup.open)closeSetup();
     stopPreview();
@@ -944,13 +949,26 @@ function settings(){
     voiceCtrl.refresh(i===3);
     calibration.show(i===3);
     if(i===3)updateModel();
-    const group=sectionToGroup(i);
-    nav.forEach((b,j)=>b.classList.toggle("active",j===group));
-    document.querySelector("h1").textContent=labels[group];
+    // Task history remains accessible from About and the tray.
+    const group=Math.min(3,Math.floor(i/2));
+    nav.forEach((b,j)=>{
+      b.classList.toggle("active",j===group);
+      if(j===group)b.setAttribute("aria-current","page");
+      else b.removeAttribute("aria-current");
+    });
+    document.querySelector("h1").textContent=i===7?"任务记录":labels[group];
+    $("stop").hidden=group!==0&&group!==2;
     $("tabs").replaceChildren();
     tabs[group].forEach((t,j)=>{
       const b=document.createElement("button");
-      b.textContent=t; b.classList.toggle("active",groupStarts[group]+j===i); b.onclick=()=>page(groupStarts[group]+j);
+      const destination=groupStarts[group]+j;
+      b.textContent=t;
+      b.classList.toggle("active",destination===i);
+      b.setAttribute("aria-pressed",String(destination===i));
+      b.onclick=()=>{
+        page(destination);
+        $("tabs").children[j].focus({preventScroll:true});
+      };
       $("tabs").append(b);
     });
     document.querySelectorAll("section").forEach((s,j)=>s.hidden=j!==i);
@@ -2239,7 +2257,12 @@ function settings(){
   $("openOnboarding").onclick=()=>openSetup(false);
   $("showPermissions").onclick=()=>openSetup(true);
   $("open").onclick=()=>{panel("hide");panel("input");};
-  $("quit").onclick=$("sideQuit").onclick=()=>panel("quit");
+  $("sideQuit").onclick=()=>panel("quit");
+  $("sideFeedback").onclick=()=>{
+    page(6);
+    $("feedbackHeading").focus({preventScroll:true});
+    $("feedbackHeading").scrollIntoView({block:"start"});
+  };
   listen("voice-settings",()=>page(3));
   listen("open-history",()=>page(7));
   listen("open-update",()=>{page(6);$("checkUpdate").click();});
