@@ -1200,6 +1200,9 @@ fn execute_task(
         *slot = None;
         return Err(format!("本机执行连接中断：{err}"));
     }
+    if service.provider == "raixis" {
+        trigger_first_command_funnel(req["mode"].as_str());
+    }
 
     let started = Instant::now();
     let mut pacer = FramePacer::default();
@@ -3789,6 +3792,92 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(is_auth_or_billing_error("锐识登录已过期，请重新登录。"));
         assert!(!is_auth_or_billing_error("网络超时，请重试。"));
     }
+}
+
+static FIRST_COMMAND_FUNNEL_SENT: AtomicBool = AtomicBool::new(false);
+
+fn should_report_funnel_stage(service_home: &Path, stage: &str) -> bool {
+    let path = service_home.join(".stardive").join("funnel-state.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    !items.iter().any(|v| v.as_str() == Some(stage))
+}
+
+/// Non-blocking, locally deduplicated `first_command_sent` activation funnel report
+/// for tasks dispatched natively through `SessionHost`.
+fn trigger_first_command_funnel(mode: Option<&str>) {
+    if FIRST_COMMAND_FUNNEL_SENT.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(paths) = BrainRuntimePaths::discover_desktop() else {
+        return;
+    };
+    if !should_report_funnel_stage(&paths.service_home, "first_command_sent") {
+        FIRST_COMMAND_FUNNEL_SENT.store(true, Ordering::Release);
+        return;
+    }
+    if !paths.root_dir.join("brain").join("python").join("python.exe").is_file() {
+        return;
+    }
+    if FIRST_COMMAND_FUNNEL_SENT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mode_clean = match mode {
+        Some("drive") => Some("drive".to_string()),
+        Some("background") => Some("background".to_string()),
+        _ => None,
+    };
+    let root_dir = paths.root_dir;
+    let _ = std::thread::Builder::new()
+        .name("stardive-funnel-first-cmd".into())
+        .spawn(move || {
+            let Ok(mut cmd) = crate::launch(&root_dir, true) else {
+                return;
+            };
+            cmd.stdout(std::process::Stdio::null());
+            let Ok(mut child) = cmd.spawn() else {
+                return;
+            };
+            let payload = match mode_clean {
+                Some(m) => json!({"op": "funnel", "stage": "first_command_sent", "mode": m}),
+                None => json!({"op": "funnel", "stage": "first_command_sent"}),
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write as _;
+                let _ = writeln!(stdin, "{payload}");
+                let _ = stdin.flush();
+            }
+            let _ = child.wait();
+        });
+}
+
+#[test]
+fn funnel_state_deduplicates_reported_stages() {
+    let dir = std::env::temp_dir().join(format!("stardive-funnel-dedup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sd = dir.join(".stardive");
+    std::fs::create_dir_all(&sd).unwrap();
+
+    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
+    std::fs::write(sd.join("funnel-state.json"), r#"["share_selected"]"#).unwrap();
+    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
+    assert!(!should_report_funnel_stage(&dir, "share_selected"));
+
+    std::fs::write(
+        sd.join("funnel-state.json"),
+        r#"["first_command_sent","share_selected"]"#,
+    )
+    .unwrap();
+    assert!(!should_report_funnel_stage(&dir, "first_command_sent"));
+
+    std::fs::write(sd.join("funnel-state.json"), "{corrupt").unwrap();
+    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
